@@ -26,3 +26,6 @@ coverage/
 .DS_Store
 Thumbs.db
 *.log
+
+# original assignment brief (kept in docs/)
+Usage Metering Billing Engine Live Capstone.pdf
