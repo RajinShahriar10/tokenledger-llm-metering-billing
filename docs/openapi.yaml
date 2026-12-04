@@ -1,0 +1,484 @@
+openapi: 3.1.0
+info:
+  title: TokenLedger Gateway API
+  version: 1.0.0
+  description: |
+    Multi-tenant LLM gateway with token metering, pre-admission quota enforcement,
+    idempotent retries and usage-based billing.
+
+    All monetary values are integer **micro-USD** (1 USD = 1,000,000 micros).
+    Billing periods are calendar months in UTC.
+  license:
+    name: MIT
+servers:
+  - url: http://localhost:3000
+    description: Local development
+tags:
+  - name: Completions
+  - name: Catalogue
+  - name: Usage
+  - name: Billing
+  - name: System
+
+security:
+  - bearerAuth: []
+
+paths:
+  /v1/chat/completions:
+    post:
+      tags: [Completions]
+      summary: Create a metered chat completion
+      description: |
+        OpenAI-compatible request shape. The gateway authenticates the tenant key,
+        applies the per-tenant rate limit, checks the `Idempotency-Key`, reserves
+        quota, calls the upstream model, then settles actual tokens and provider
+        cost into the immutable ledger.
+      operationId: createChatCompletion
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: false
+          schema:
+            type: string
+            maxLength: 200
+          description: |
+            Safe-retry key, unique per tenant. Same key + same payload replays the
+            stored response and bills nothing. Same key + different payload returns
+            `409 idempotency_key_reuse`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatRequest'
+            examples:
+              simple:
+                summary: Minimal request
+                value:
+                  model: qwen2.5:3b
+                  messages:
+                    - role: user
+                      content: Explain token metering in one sentence.
+                  max_tokens: 128
+      responses:
+        '200':
+          description: Metered completion
+          headers:
+            x-request-id:
+              schema: { type: string }
+            x-meter-prompt-tokens:
+              schema: { type: integer }
+            x-meter-completion-tokens:
+              schema: { type: integer }
+            x-meter-total-tokens:
+              schema: { type: integer }
+            x-meter-cost-micros:
+              schema: { type: integer }
+            x-quota-used-tokens:
+              schema: { type: integer }
+            x-quota-remaining-tokens:
+              schema: { type: integer }
+            x-idempotent-replay:
+              schema: { type: boolean }
+            x-ratelimit-limit-requests:
+              schema: { type: integer }
+            x-ratelimit-remaining-requests:
+              schema: { type: integer }
+            x-ratelimit-reset-requests:
+              schema: { type: string, format: date-time }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '502':
+          $ref: '#/components/responses/UpstreamError'
+
+  /v1/models:
+    get:
+      tags: [Catalogue]
+      summary: List priced models
+      operationId: listModels
+      responses:
+        '200':
+          description: Available models
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [object, data]
+                properties:
+                  object:
+                    type: string
+                    const: list
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Model'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/usage:
+    get:
+      tags: [Usage]
+      summary: Current-period usage, quota and invoice preview
+      operationId: getUsage
+      responses:
+        '200':
+          description: Tenant usage snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UsageResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/stripe/webhook:
+    post:
+      tags: [Billing]
+      summary: Stripe webhook receiver
+      description: |
+        Requires a valid `Stripe-Signature` header computed over the exact raw body
+        with `STRIPE_WEBHOOK_SECRET`. Events are processed at most once by event ID.
+        Forged signatures are rejected and recorded for audit.
+      operationId: stripeWebhook
+      security: []
+      parameters:
+        - in: header
+          name: Stripe-Signature
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Event processed (or duplicate)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  received: { type: boolean }
+                  duplicate: { type: boolean }
+                  type: { type: string }
+        '400':
+          description: Missing or invalid signature
+
+  /api/health:
+    get:
+      tags: [System]
+      summary: Liveness and runtime mode
+      operationId: health
+      security: []
+      responses:
+        '200':
+          description: Service is ready
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  service: { type: string }
+                  version: { type: string }
+                  database: { type: string }
+                  tenants: { type: integer }
+                  llmMode: { type: string, enum: [ollama, mock] }
+                  defaultModel: { type: string }
+                  stripeMode: { type: string, enum: [simulator, live-test] }
+                  models:
+                    type: array
+                    items: { type: string }
+                  time: { type: string, format: date-time }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Tenant API key with the `sk_mtr_` prefix. Stored as a SHA-256 hash.
+
+  responses:
+    BadRequest:
+      description: Invalid request
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            modelNotFound:
+              value:
+                error:
+                  message: Unknown model "gpt-9".
+                  type: invalid_request_error
+                  code: model_not_found
+                  param: model
+    Unauthorized:
+      description: Missing, invalid or revoked API key
+      headers:
+        www-authenticate:
+          schema: { type: string, const: Bearer }
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    Conflict:
+      description: Idempotency conflict
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            reusedKey:
+              value:
+                error:
+                  message: Idempotency key was reused with a different payload.
+                  type: invalid_request_error
+                  code: idempotency_key_reuse
+                  param: null
+            inFlight:
+              value:
+                error:
+                  message: An identical request is still in flight.
+                  type: invalid_request_error
+                  code: idempotency_in_progress
+                  param: null
+    RateLimited:
+      description: Rate limit or hard quota exhausted
+      headers:
+        retry-after:
+          schema: { type: integer }
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            quota:
+              value:
+                error:
+                  message: Monthly token quota reached (50,000 of 50,000 used).
+                  type: rate_limit_error
+                  code: quota_exceeded
+                  param: null
+            rate:
+              value:
+                error:
+                  message: Rate limit exceeded. Retry in 37s.
+                  type: rate_limit_error
+                  code: rate_limit_exceeded
+                  param: null
+    UpstreamError:
+      description: Model provider failure; no tokens are billed
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            timeout:
+              value:
+                error:
+                  message: The model timed out before completing.
+                  type: api_error
+                  code: model_timeout
+                  param: null
+
+  schemas:
+    ChatRequest:
+      type: object
+      required: [messages]
+      additionalProperties: false
+      properties:
+        model:
+          type: string
+          description: One of the IDs from `GET /v1/models`. Defaults to `DEFAULT_MODEL`.
+          example: qwen2.5:3b
+        messages:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items:
+            $ref: '#/components/schemas/Message'
+        max_tokens:
+          type: integer
+          minimum: 1
+          maximum: 4096
+          default: 512
+          description: Also used as the quota reservation and upstream `num_predict`.
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 2
+          default: 0.2
+        stream:
+          type: boolean
+          const: false
+          description: Streaming is rejected so token settlement stays atomic.
+    Message:
+      type: object
+      required: [role, content]
+      additionalProperties: false
+      properties:
+        role:
+          type: string
+          enum: [system, user, assistant]
+        content:
+          type: string
+          minLength: 1
+          maxLength: 32000
+    ChatResponse:
+      type: object
+      required: [id, object, created, model, choices, usage]
+      properties:
+        id:
+          type: string
+          example: chatcmpl_req_9f2c1d
+        object:
+          type: string
+          const: chat.completion
+        created:
+          type: integer
+        model:
+          type: string
+        choices:
+          type: array
+          items:
+            type: object
+            required: [index, message, finish_reason]
+            properties:
+              index: { type: integer, const: 0 }
+              message:
+                type: object
+                required: [role, content]
+                properties:
+                  role: { type: string, const: assistant }
+                  content: { type: string }
+              finish_reason:
+                type: string
+                enum: [stop, length]
+        usage:
+          type: object
+          required: [prompt_tokens, completion_tokens, total_tokens]
+          properties:
+            prompt_tokens: { type: integer }
+            completion_tokens: { type: integer }
+            total_tokens: { type: integer }
+    Model:
+      type: object
+      required: [id, object, owned_by, context_window, pricing]
+      properties:
+        id:
+          type: string
+          example: qwen2.5:3b
+        object:
+          type: string
+          const: model
+        owned_by:
+          type: string
+          const: tokenledger
+        context_window:
+          type: integer
+        pricing:
+          type: object
+          required: [input_micros_per_mtok, output_micros_per_mtok]
+          properties:
+            input_micros_per_mtok:
+              type: integer
+              description: Modelled provider cost per million input tokens, in micro-USD.
+            output_micros_per_mtok:
+              type: integer
+    UsageResponse:
+      type: object
+      required: [tenant, period, usage, quota, invoice, rate_limit]
+      properties:
+        tenant:
+          type: object
+          required: [id, name, plan]
+          properties:
+            id: { type: string }
+            name: { type: string }
+            plan: { type: string }
+        period:
+          type: object
+          required: [key, label, start, end, days_remaining]
+          properties:
+            key: { type: string, example: '2026-12' }
+            label: { type: string, example: December 2026 }
+            start: { type: string, format: date-time }
+            end: { type: string, format: date-time }
+            days_remaining: { type: integer }
+        usage:
+          type: object
+          properties:
+            requests: { type: integer }
+            success_requests: { type: integer }
+            error_requests: { type: integer }
+            blocked_requests: { type: integer }
+            prompt_tokens: { type: integer }
+            completion_tokens: { type: integer }
+            total_tokens: { type: integer }
+            provider_cost_micros: { type: integer }
+        quota:
+          type: object
+          properties:
+            included_tokens: { type: integer }
+            used_tokens: { type: integer }
+            remaining_tokens: { type: integer }
+            overage_tokens: { type: integer }
+            usage_pct: { type: number, example: 52.8 }
+            hard_cap: { type: boolean }
+            blocked: { type: boolean }
+        invoice:
+          type: object
+          properties:
+            subscription_micros: { type: integer }
+            overage_micros: { type: integer }
+            total_micros: { type: integer }
+        rate_limit:
+          type: object
+          properties:
+            requests_per_minute: { type: integer }
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [message, type, code, param]
+          properties:
+            message:
+              type: string
+            type:
+              type: string
+              enum:
+                - invalid_request_error
+                - authentication_error
+                - rate_limit_error
+                - api_error
+            code:
+              type: string
+              enum:
+                - invalid_request
+                - missing_api_key
+                - invalid_api_key
+                - model_not_found
+                - idempotency_key_reuse
+                - idempotency_in_progress
+                - rate_limit_exceeded
+                - quota_exceeded
+                - upstream_error
+                - model_timeout
+                - internal_error
+            param:
+              type: [string, 'null']
