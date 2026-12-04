@@ -1,5 +1,7 @@
 # TokenLedger — LLM Usage Metering & Billing
 
+[![TokenLedger CI](https://github.com/RajinShahriar10/flyrank-seo-task-api/actions/workflows/tokenledger-ci.yml/badge.svg)](https://github.com/RajinShahriar10/flyrank-seo-task-api/actions/workflows/tokenledger-ci.yml)
+
 A production-style, multi-tenant **LLM API gateway** that meters tokens, enforces quota before money is spent, and turns usage into invoices — with a Stripe-grade billing flow that can be demonstrated end-to-end without a paid Stripe account.
 
 Built for the FlyRank backend internship capstone. Everything runs locally on free software: Next.js, SQLite, and a local Ollama model.
